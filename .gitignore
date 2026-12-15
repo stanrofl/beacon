@@ -1,0 +1,8 @@
+.zig/
+.zig-cache/
+zig-out/
+*.key
+*.secret
+*.local.zon
+.env
+.DS_Store

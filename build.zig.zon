@@ -1,0 +1,14 @@
+.{
+    .name = .beacon,
+    .version = "0.1.0",
+    .fingerprint = 0x244829e719bab164,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{},
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "configs",
+        "scripts",
+    },
+}

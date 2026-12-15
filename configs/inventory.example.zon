@@ -1,0 +1,24 @@
+.{
+    .controller_key_path = null,
+    .timeout_ms = 5000,
+    .nodes = .{
+        .{
+            .node_id = "mac-local",
+            .host = "127.0.0.1",
+            .port = 9470,
+            .labels = .{
+                .{ .key = "role", .value = "workstation" },
+                .{ .key = "os", .value = "macos" },
+            },
+        },
+        .{
+            .node_id = "ubuntu-1",
+            .host = "100.64.0.10",
+            .port = 9470,
+            .labels = .{
+                .{ .key = "role", .value = "server" },
+                .{ .key = "os", .value = "linux" },
+            },
+        },
+    },
+}
