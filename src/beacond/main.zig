@@ -45,7 +45,22 @@ pub fn main(init: std.process.Init) !void {
     const io = init.io;
 
     const args = try init.minimal.args.toSlice(arena);
-    var config_path: []const u8 = "beacond.zon";
+    if (args.len >= 2 and std.mem.eql(u8, args[1], "init")) {
+        try runInit(io, arena, init.environ_map, args[2..]);
+        return;
+    }
+
+    var config_path_opt: ?[]const u8 = null;
+    var node_id_opt: ?[]const u8 = null;
+    var listen_opt: ?[]const u8 = null;
+    var allow_any_listen = false;
+    var allow_exec = false;
+    var allow_containers = false;
+    var no_update = false;
+    var docker_socket_opt: ?[]const u8 = null;
+    var cli_keys: std.ArrayList([]const u8) = .empty;
+    var cli_labels: std.ArrayList([]const u8) = .empty;
+    var cli_exec_allow: std.ArrayList([]const u8) = .empty;
     var max_requests: ?u64 = null;
     var no_exit_on_update = false;
 
@@ -64,7 +79,39 @@ pub fn main(init: std.process.Init) !void {
         } else if (std.mem.eql(u8, arg, "--config") or std.mem.eql(u8, arg, "-c")) {
             i += 1;
             if (i >= args.len) fatal(io, "missing path after {s}", .{arg});
-            config_path = args[i];
+            config_path_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--key") or std.mem.eql(u8, arg, "-k")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing key or .pub path after {s}", .{arg});
+            try cli_keys.append(arena, args[i]);
+        } else if (std.mem.eql(u8, arg, "--node-id") or std.mem.eql(u8, arg, "-n")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing node ID after {s}", .{arg});
+            node_id_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--listen") or std.mem.eql(u8, arg, "-L")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing address after {s}", .{arg});
+            listen_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--allow-any-listen")) {
+            allow_any_listen = true;
+        } else if (std.mem.eql(u8, arg, "--label") or std.mem.eql(u8, arg, "-l")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing k=v label after {s}", .{arg});
+            try appendLabelsArg(io, arena, &cli_labels, args[i]);
+        } else if (std.mem.eql(u8, arg, "--allow-exec")) {
+            allow_exec = true;
+        } else if (std.mem.eql(u8, arg, "--exec-allow")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing executable path after --exec-allow", .{});
+            try cli_exec_allow.append(arena, args[i]);
+        } else if (std.mem.eql(u8, arg, "--allow-containers")) {
+            allow_containers = true;
+        } else if (std.mem.eql(u8, arg, "--docker-socket")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing path after --docker-socket", .{});
+            docker_socket_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--no-update")) {
+            no_update = true;
         } else if (std.mem.eql(u8, arg, "--max-requests")) {
             i += 1;
             if (i >= args.len) fatal(io, "missing count after --max-requests", .{});
@@ -78,8 +125,41 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    const validated_cfg = config.loadFromFile(io, gpa, arena, config_path) catch |err| {
-        fatal(io, "failed to load config '{s}': {s}", .{ config_path, @errorName(err) });
+    const resolved_cfg_path: ?[]const u8 = if (config_path_opt) |cp|
+        try stdx.fs.expandHomeAlloc(arena, init.environ_map, cp)
+    else if (stdx.fs.fileExists(io, "beacond.zon"))
+        "beacond.zon"
+    else if (stdx.fs.defaultConfigDirAlloc(arena, init.environ_map)) |cfg_dir| blk: {
+        const candidate = try std.fs.path.join(arena, &.{ cfg_dir, "beacond.zon" });
+        break :blk if (stdx.fs.fileExists(io, candidate)) candidate else null;
+    } else |_| null;
+
+    const file_cfg: config.BeacondFileConfig = if (resolved_cfg_path) |cfg_path|
+        config.loadFileConfig(io, gpa, arena, cfg_path) catch |err| {
+            fatal(io, "failed to load config '{s}': {s}", .{ cfg_path, @errorName(err) });
+        }
+    else
+        .{};
+
+    const validated_cfg = config.buildAndValidate(io, arena, init.environ_map, file_cfg, .{
+        .node_id = node_id_opt,
+        .listen = listen_opt,
+        .allow_any_listen = allow_any_listen,
+        .labels = cli_labels.items,
+        .allow_exec = allow_exec,
+        .allow_containers = allow_containers,
+        .no_update = no_update,
+        .exec_allowlist = cli_exec_allow.items,
+        .docker_socket = docker_socket_opt,
+        .keys = cli_keys.items,
+    }) catch |err| {
+        if (err == error.NoAuthorizedControllers and resolved_cfg_path == null) {
+            fatal(io, "no authorized controller keys configured (no ./beacond.zon or ~/.config/beacon/beacond.zon found); pass -k <pubkey_hex|path.pub> or run `beacond init`", .{});
+        }
+        if (resolved_cfg_path) |cfg_path| {
+            fatal(io, "invalid config '{s}': {s}", .{ cfg_path, @errorName(err) });
+        }
+        fatal(io, "invalid configuration: {s}", .{@errorName(err)});
     };
 
     updater.cleanupCurrentExeOldBinary(io, arena);
@@ -93,13 +173,13 @@ pub fn main(init: std.process.Init) !void {
 
     var server = stdx.net.listen(
         io,
-        validated_cfg.raw.listen_host,
-        validated_cfg.raw.listen_port,
-        validated_cfg.raw.allow_any_listen,
+        validated_cfg.listen_host,
+        validated_cfg.listen_port,
+        validated_cfg.allow_any_listen,
     ) catch |err| {
         fatal(io, "failed to bind {s}:{d}: {s}", .{
-            validated_cfg.raw.listen_host,
-            validated_cfg.raw.listen_port,
+            validated_cfg.listen_host,
+            validated_cfg.listen_port,
             @errorName(err),
         });
     };
@@ -107,9 +187,9 @@ pub fn main(init: std.process.Init) !void {
 
     logErr(io, "beacond v{s} node_id={s} listening={s}:{d}", .{
         proto.agent_version,
-        validated_cfg.raw.node_id,
-        validated_cfg.raw.listen_host,
-        validated_cfg.raw.listen_port,
+        validated_cfg.node_id,
+        validated_cfg.listen_host,
+        validated_cfg.listen_port,
     });
 
     var ctx: ServerContext = .{
@@ -275,7 +355,7 @@ fn handleRpc(ctx: *ServerContext, arena: std.mem.Allocator, stream: std.Io.net.S
         arena,
         ctx.nonce_cache,
         req,
-        ctx.cfg.raw.node_id,
+        ctx.cfg.node_id,
         ctx.cfg.authorized_keys,
         now_sec,
     ) catch |err| {
@@ -293,9 +373,9 @@ fn handleRpc(ctx: *ServerContext, arena: std.mem.Allocator, stream: std.Io.net.S
     if (std.mem.eql(u8, req.method, "health.get")) {
         const snap = ctx.sampler.snapshot(
             arena,
-            ctx.cfg.raw.node_id,
-            ctx.cfg.raw.labels,
-            ctx.cfg.raw.capabilities,
+            ctx.cfg.node_id,
+            ctx.cfg.labels,
+            ctx.cfg.capabilities,
         ) catch {
             sendErrorFrame(ctx.io, arena, stream, hdr.request_id, "ERR_INTERNAL", "failed to collect health telemetry");
             return false;
@@ -328,7 +408,7 @@ fn checkContainersEligible(
         sendErrorFrame(ctx.io, arena, stream, request_id, "ERR_UNSUPPORTED", "containers primitive is only supported on Linux");
         return false;
     }
-    if (!ctx.cfg.raw.capabilities.allow_containers) {
+    if (!ctx.cfg.capabilities.allow_containers) {
         sendErrorFrame(ctx.io, arena, stream, request_id, "ERR_FORBIDDEN", "containers capability is disabled on this node");
         return false;
     }
@@ -367,7 +447,7 @@ fn handleContainersList(
         return;
     };
 
-    const resp = platform.docker.listContainers(ctx.io, arena, ctx.cfg.raw.docker_socket_path, params.all) catch |err| {
+    const resp = platform.docker.listContainers(ctx.io, arena, ctx.cfg.docker_socket_path, params.all) catch |err| {
         sendDockerError(ctx.io, arena, stream, request_id, err);
         return;
     };
@@ -401,7 +481,7 @@ fn handleContainersAction(
         }
     }
 
-    const resp = platform.docker.containerAction(ctx.io, arena, ctx.cfg.raw.docker_socket_path, params) catch |err| {
+    const resp = platform.docker.containerAction(ctx.io, arena, ctx.cfg.docker_socket_path, params) catch |err| {
         sendDockerError(ctx.io, arena, stream, request_id, err);
         return;
     };
@@ -442,7 +522,7 @@ fn handleContainersLogs(
     const end_info = platform.docker.streamLogs(
         ctx.io,
         arena,
-        ctx.cfg.raw.docker_socket_path,
+        ctx.cfg.docker_socket_path,
         params,
         &sink,
         stream.socket.handle,
@@ -467,7 +547,7 @@ fn handleExecRun(
     request_id: u32,
     params_json: []const u8,
 ) void {
-    if (!ctx.cfg.raw.capabilities.allow_exec) {
+    if (!ctx.cfg.capabilities.allow_exec) {
         sendErrorFrame(ctx.io, arena, stream, request_id, "ERR_FORBIDDEN", "exec capability is disabled on this node");
         return;
     }
@@ -482,11 +562,11 @@ fn handleExecRun(
         return;
     }
 
-    if (!config.isExecCommandAllowed(ctx.cfg.raw, params.argv[0])) {
+    if (!config.isExecCommandAllowed(ctx.cfg, params.argv[0])) {
         sendErrorFrame(ctx.io, arena, stream, request_id, "ERR_FORBIDDEN", "command not in exec_allowlist");
         return;
     }
-    if (!config.isExecCwdCombinationAllowed(ctx.cfg.raw, params)) {
+    if (!config.isExecCwdCombinationAllowed(ctx.cfg, params)) {
         sendErrorFrame(ctx.io, arena, stream, request_id, "ERR_FORBIDDEN", "relative command with cwd is forbidden under exec_allowlist");
         return;
     }
@@ -519,7 +599,7 @@ fn handleAgentUpdate(
     request_id: u32,
     params_json: []const u8,
 ) bool {
-    if (!ctx.cfg.raw.capabilities.allow_update) {
+    if (!ctx.cfg.capabilities.allow_update) {
         sendErrorFrame(ctx.io, arena, stream, request_id, "ERR_FORBIDDEN", "agent.update capability is disabled on this node");
         return false;
     }
@@ -653,18 +733,227 @@ fn fatal(io: std.Io, comptime fmt: []const u8, args: anytype) noreturn {
     std.process.exit(1);
 }
 
+fn appendLabelsArg(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    list: *std.ArrayList([]const u8),
+    raw: []const u8,
+) !void {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) fatal(io, "empty --label value", .{});
+    var parts = std.mem.splitScalar(u8, trimmed, ',');
+    while (parts.next()) |raw_part| {
+        const part = std.mem.trim(u8, raw_part, " \t");
+        if (part.len == 0) fatal(io, "invalid --label '{s}'", .{raw});
+        try list.append(arena, part);
+    }
+}
+
+fn runInit(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    args: []const []const u8,
+) !void {
+    var out_path_opt: ?[]const u8 = null;
+    var node_id_opt: ?[]const u8 = null;
+    var listen_opt: ?[]const u8 = null;
+    var allow_any_listen = false;
+    var allow_exec = false;
+    var allow_containers = false;
+    var no_update = false;
+    var docker_socket_opt: ?[]const u8 = null;
+    var force = false;
+    var keys: std.ArrayList([]const u8) = .empty;
+    var labels: std.ArrayList([]const u8) = .empty;
+    var exec_allow: std.ArrayList([]const u8) = .empty;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--out") or std.mem.eql(u8, arg, "-o")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing path after {s}", .{arg});
+            out_path_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--key") or std.mem.eql(u8, arg, "-k")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing key or .pub path after {s}", .{arg});
+            try keys.append(arena, args[i]);
+        } else if (std.mem.eql(u8, arg, "--node-id") or std.mem.eql(u8, arg, "-n")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing node ID after {s}", .{arg});
+            node_id_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--listen") or std.mem.eql(u8, arg, "-L")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing address after {s}", .{arg});
+            listen_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--allow-any-listen")) {
+            allow_any_listen = true;
+        } else if (std.mem.eql(u8, arg, "--label") or std.mem.eql(u8, arg, "-l")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing k=v label after {s}", .{arg});
+            try appendLabelsArg(io, arena, &labels, args[i]);
+        } else if (std.mem.eql(u8, arg, "--allow-exec")) {
+            allow_exec = true;
+        } else if (std.mem.eql(u8, arg, "--exec-allow")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing executable path after --exec-allow", .{});
+            try exec_allow.append(arena, args[i]);
+        } else if (std.mem.eql(u8, arg, "--allow-containers")) {
+            allow_containers = true;
+        } else if (std.mem.eql(u8, arg, "--docker-socket")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing path after --docker-socket", .{});
+            docker_socket_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--no-update")) {
+            no_update = true;
+        } else if (std.mem.eql(u8, arg, "--force") or std.mem.eql(u8, arg, "-f")) {
+            force = true;
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            try printInitUsage(io);
+            return;
+        } else {
+            fatal(io, "unknown init option: {s}", .{arg});
+        }
+    }
+
+    const default_cfg_dir: ?[]const u8 = stdx.fs.defaultConfigDirAlloc(arena, environ_map) catch null;
+    const default_out_path: ?[]const u8 = if (default_cfg_dir) |dir|
+        try std.fs.path.join(arena, &.{ dir, "beacond.zon" })
+    else
+        null;
+
+    const out_path = if (out_path_opt) |raw_out|
+        try stdx.fs.expandHomeAlloc(arena, environ_map, raw_out)
+    else
+        default_out_path orelse fatal(io, "cannot resolve default config directory (pass -o <path>)", .{});
+
+    var auto_key_path: ?[]const u8 = null;
+    if (keys.items.len == 0) {
+        if (default_cfg_dir) |dir| {
+            const candidate_pub = try std.fs.path.join(arena, &.{ dir, "controller.pub" });
+            if (stdx.fs.fileExists(io, candidate_pub)) {
+                try keys.append(arena, candidate_pub);
+                auto_key_path = candidate_pub;
+            }
+        }
+        if (keys.items.len == 0) {
+            fatal(io, "missing controller public key: pass -k <pubkey_hex|path.pub> (or run `tower keygen` first)", .{});
+        }
+    }
+
+    const resolved_hex_keys = try arena.alloc([]const u8, keys.items.len);
+    for (keys.items, 0..) |spec, idx| {
+        const ak = config.resolveKeySpec(io, arena, environ_map, spec) catch |err| {
+            fatal(io, "invalid controller key '{s}': {s}", .{ spec, @errorName(err) });
+        };
+        const hex_buf = try arena.alloc(u8, 64);
+        _ = stdx.hex.encodeLower(&ak.public_key.toBytes(), hex_buf);
+        resolved_hex_keys[idx] = hex_buf;
+    }
+
+    const file_cfg: config.BeacondFileConfig = .{
+        .node_id = node_id_opt,
+        .listen = listen_opt orelse config.default_listen,
+        .allow_any_listen = allow_any_listen,
+        .labels = labels.items,
+        .allow_exec = allow_exec,
+        .allow_containers = allow_containers,
+        .allow_update = !no_update,
+        .exec_allowlist = exec_allow.items,
+        .docker_socket = docker_socket_opt orelse config.default_docker_socket,
+        .keys = resolved_hex_keys,
+    };
+
+    const validated = config.buildAndValidate(io, arena, environ_map, file_cfg, .{}) catch |err| {
+        fatal(io, "invalid configuration: {s}", .{@errorName(err)});
+    };
+
+    const zon_bytes = try config.formatConfigZonAlloc(arena, file_cfg);
+    stdx.fs.writeFilePublic(io, out_path, zon_bytes, force) catch |err| {
+        fatal(io, "failed to write '{s}': {s} (use --force to overwrite)", .{ out_path, @errorName(err) });
+    };
+
+    const is_default_location = std.mem.eql(u8, out_path, "beacond.zon") or
+        std.mem.eql(u8, out_path, "./beacond.zon") or
+        (default_out_path != null and std.mem.eql(u8, out_path, default_out_path.?));
+
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.File.stdout().writer(io, &buf);
+    try w.interface.print("Wrote {s}\n", .{out_path});
+    if (auto_key_path) |akp| {
+        try w.interface.print("  key:    {s} ({s}...)\n", .{ akp, resolved_hex_keys[0][0..16] });
+    } else {
+        try w.interface.print("  keys:   {d} authorized controller(s)\n", .{resolved_hex_keys.len});
+    }
+    if (node_id_opt == null) {
+        try w.interface.print("  node:   {s} (from hostname)\n", .{validated.node_id});
+    } else {
+        try w.interface.print("  node:   {s}\n", .{validated.node_id});
+    }
+    try w.interface.print("  listen: {s}:{d}\n", .{ validated.listen_host, validated.listen_port });
+    if (is_default_location) {
+        try w.interface.writeAll("\nStart with:\n  beacond\n");
+    } else {
+        try w.interface.print("\nStart with:\n  beacond -c {s}\n", .{out_path});
+    }
+    try w.interface.flush();
+}
+
+fn printInitUsage(io: std.Io) !void {
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.File.stdout().writer(io, &buf);
+    try w.interface.writeAll(
+        \\Usage: beacond init [options]
+        \\
+        \\Creates a minimal beacond.zon config file (default: ~/.config/beacon/beacond.zon).
+        \\If -k is omitted, uses ~/.config/beacon/controller.pub when present.
+        \\
+        \\Options:
+        \\  -o, --out <path>          Output config path
+        \\  -k, --key <hex|path>      Authorized controller pubkey hex or .pub path (repeatable)
+        \\  -n, --node-id <id>        Explicit node ID (defaults to local hostname at runtime)
+        \\  -L, --listen <host[:port]> Listen address (default: 127.0.0.1:9470)
+        \\      --allow-any-listen    Allow binding 0.0.0.0 / :: wildcard addresses
+        \\  -l, --label <k=v,...>     Node label(s) (repeatable)
+        \\      --allow-exec          Enable exec.run RPCs
+        \\      --exec-allow <cmd>    Restrict exec.run to exact argv[0] (repeatable)
+        \\      --allow-containers    Enable Linux Docker container RPCs
+        \\      --docker-socket <p>   Docker Engine Unix socket path
+        \\      --no-update           Disable agent.update RPCs
+        \\  -f, --force               Overwrite existing config file
+        \\  -h, --help                Show this help
+        \\
+    );
+    try w.interface.flush();
+}
+
 fn printUsage(io: std.Io) !void {
-    var buf: [512]u8 = undefined;
+    var buf: [1024]u8 = undefined;
     var w = std.Io.File.stdout().writer(io, &buf);
     try w.interface.writeAll(
         \\Usage: beacond [options]
+        \\       beacond init [options]
+        \\
+        \\Runs with no config file when -k is given, or loads ./beacond.zon or
+        \\~/.config/beacon/beacond.zon automatically. CLI flags override config values.
         \\
         \\Options:
-        \\  -c, --config <path>       Path to beacond.zon (default: ./beacond.zon)
-        \\      --max-requests <N>    Exit cleanly after handling N connections
-        \\      --no-exit-on-update   Swap binary on agent.update without exiting process
-        \\  -v, --version             Print version and exit
-        \\  -h, --help                Show this help
+        \\  -c, --config <path>        Path to beacond.zon
+        \\  -k, --key <hex|path>       Authorized controller pubkey hex or .pub path (repeatable)
+        \\  -n, --node-id <id>         Node ID (default: local hostname)
+        \\  -L, --listen <host[:port]> Listen address (default: 127.0.0.1:9470)
+        \\      --allow-any-listen     Allow binding 0.0.0.0 / :: wildcard addresses
+        \\  -l, --label <k=v,...>      Node label(s) (repeatable)
+        \\      --allow-exec           Enable exec.run RPCs
+        \\      --exec-allow <cmd>     Restrict exec.run to exact argv[0] (repeatable)
+        \\      --allow-containers     Enable Linux Docker container RPCs
+        \\      --docker-socket <path> Docker Engine Unix socket path
+        \\      --no-update            Disable agent.update RPCs
+        \\      --max-requests <N>     Exit cleanly after handling N connections
+        \\      --no-exit-on-update    Swap binary on agent.update without exiting process
+        \\  -v, --version              Print version and exit
+        \\  -h, --help                 Show this help
         \\
     );
     try w.interface.flush();
@@ -700,18 +989,14 @@ test "beacond RPC handler serves health.get and rejects invalid frames and repla
         arena,
         \\.{{
         \\    .node_id = "loopback-node",
-        \\    .listen_host = "127.0.0.1",
-        \\    .listen_port = 9470,
-        \\    .labels = .{{
-        \\        .{{ .key = "role", .value = "test" }},
-        \\    }},
-        \\    .authorized_controllers = .{{ "{s}" }},
+        \\    .labels = .{{ "role=test" }},
+        \\    .keys = .{{ "{s}" }},
         \\}}
     ,
         .{pub_hex},
         0,
     );
-    const validated = try config.parseAndValidate(gpa, arena, cfg_valid_zon, "test.zon");
+    const validated = try config.parseAndValidate(io, gpa, arena, cfg_valid_zon, "test.zon");
 
     var sampler = platform.HealthSampler.init(io);
     try sampler.start();
@@ -847,15 +1132,15 @@ test "beacond exec.run enforces allowlist, streams output, and cancels on discon
         arena,
         \\.{{
         \\    .node_id = "exec-node",
-        \\    .capabilities = .{{ .allow_exec = true }},
+        \\    .allow_exec = true,
         \\    .exec_allowlist = .{{ "/bin/echo", "/bin/sh" }},
-        \\    .authorized_controllers = .{{ "{s}" }},
+        \\    .keys = .{{ "{s}" }},
         \\}}
     ,
         .{pub_hex},
         0,
     );
-    const validated = try config.parseAndValidate(gpa, arena, cfg_zon, "exec.zon");
+    const validated = try config.parseAndValidate(io, gpa, arena, cfg_zon, "exec.zon");
 
     var sampler = platform.HealthSampler.init(io);
     defer sampler.deinit();
@@ -975,14 +1260,14 @@ test "beacond enforces Linux-only / allow_containers gate on containers.* RPCs" 
         arena,
         \\.{{
         \\    .node_id = "c-node",
-        \\    .capabilities = .{{ .allow_containers = false }},
-        \\    .authorized_controllers = .{{ "{s}" }},
+        \\    .allow_containers = false,
+        \\    .keys = .{{ "{s}" }},
         \\}}
     ,
         .{pub_hex},
         0,
     );
-    const validated = try config.parseAndValidate(gpa, arena, cfg_zon, "c.zon");
+    const validated = try config.parseAndValidate(io, gpa, arena, cfg_zon, "c.zon");
 
     var sampler = platform.HealthSampler.init(io);
     defer sampler.deinit();
@@ -1034,14 +1319,14 @@ test "beacond agent.update enforces allow_update, param URL checks, release key 
             arena,
             \\.{{
             \\    .node_id = "u-disabled",
-            \\    .capabilities = .{{ .allow_update = false }},
-            \\    .authorized_controllers = .{{ "{s}" }},
+            \\    .allow_update = false,
+            \\    .keys = .{{ "{s}" }},
             \\}}
         ,
             .{pub_hex},
             0,
         );
-        const validated = try config.parseAndValidate(gpa, arena, cfg_zon, "u1.zon");
+        const validated = try config.parseAndValidate(io, gpa, arena, cfg_zon, "u1.zon");
         var sampler = platform.HealthSampler.init(io);
         defer sampler.deinit();
         var nonce_cache = proto.auth.NonceCache.init();
@@ -1077,14 +1362,14 @@ test "beacond agent.update enforces allow_update, param URL checks, release key 
         arena,
         \\.{{
         \\    .node_id = "u-node",
-        \\    .capabilities = .{{ .allow_update = true }},
-        \\    .authorized_controllers = .{{ "{s}" }},
+        \\    .allow_update = true,
+        \\    .keys = .{{ "{s}" }},
         \\}}
     ,
         .{pub_hex},
         0,
     );
-    const validated_enabled = try config.parseAndValidate(gpa, arena, cfg_enabled_zon, "u2.zon");
+    const validated_enabled = try config.parseAndValidate(io, gpa, arena, cfg_enabled_zon, "u2.zon");
     var sampler = platform.HealthSampler.init(io);
     defer sampler.deinit();
     var nonce_cache = proto.auth.NonceCache.init();
@@ -1182,15 +1467,15 @@ test "beacond handles idle timeout, extreme minInt(i64) timestamp, and NUL/cwd e
         arena,
         \\.{{
         \\    .node_id = "hardened-node",
-        \\    .capabilities = .{{ .allow_exec = true }},
+        \\    .allow_exec = true,
         \\    .exec_allowlist = .{{ "/bin/echo", "echo" }},
-        \\    .authorized_controllers = .{{ "{s}" }},
+        \\    .keys = .{{ "{s}" }},
         \\}}
     ,
         .{pub_hex},
         0,
     );
-    const validated = try config.parseAndValidate(gpa, arena, cfg_zon, "hardened.zon");
+    const validated = try config.parseAndValidate(io, gpa, arena, cfg_zon, "hardened.zon");
 
     var sampler = platform.HealthSampler.init(io);
     defer sampler.deinit();
@@ -1298,15 +1583,15 @@ test "beacond handles idle timeout, extreme minInt(i64) timestamp, and NUL/cwd e
             arena,
             \\.{{
             \\    .node_id = "shutdown-node",
-            \\    .capabilities = .{{ .allow_exec = true }},
+            \\    .allow_exec = true,
             \\    .exec_allowlist = .{{ "/bin/sh" }},
-            \\    .authorized_controllers = .{{ "{s}" }},
+            \\    .keys = .{{ "{s}" }},
             \\}}
         ,
             .{pub_hex},
             0,
         );
-        const sh_validated = try config.parseAndValidate(gpa, arena, sh_cfg_zon, "shutdown.zon");
+        const sh_validated = try config.parseAndValidate(io, gpa, arena, sh_cfg_zon, "shutdown.zon");
         var sh_ctx: ServerContext = .{
             .io = io,
             .gpa = gpa,

@@ -104,3 +104,63 @@ pub fn defaultConfigDirAlloc(
     }
     return error.MissingHomeDirectory;
 }
+
+/// Expands leading `~` or `~/` (and `~\` on Windows) against `home_dir_opt`.
+pub fn expandHomeWithBaseAlloc(
+    allocator: std.mem.Allocator,
+    home_dir_opt: ?[]const u8,
+    path: []const u8,
+) error{OutOfMemory}![]u8 {
+    if (home_dir_opt) |home| {
+        if (home.len > 0) {
+            if (std.mem.eql(u8, path, "~")) {
+                return allocator.dupe(u8, home);
+            }
+            if (std.mem.startsWith(u8, path, "~/") or
+                (builtin.os.tag == .windows and std.mem.startsWith(u8, path, "~\\")))
+            {
+                return std.fs.path.join(allocator, &.{ home, path[2..] });
+            }
+        }
+    }
+    return allocator.dupe(u8, path);
+}
+
+/// Expands leading `~` or `~/` using `HOME` (or `USERPROFILE` on Windows).
+pub fn expandHomeAlloc(
+    allocator: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    path: []const u8,
+) error{OutOfMemory}![]u8 {
+    const home_opt: ?[]const u8 = if (builtin.os.tag == .windows)
+        environ_map.get("USERPROFILE") orelse environ_map.get("HOME")
+    else
+        environ_map.get("HOME");
+    return expandHomeWithBaseAlloc(allocator, home_opt, path);
+}
+
+test "expandHomeWithBaseAlloc expands tilde prefixes cleanly" {
+    const gpa = std.testing.allocator;
+
+    const p1 = try expandHomeWithBaseAlloc(gpa, "/Users/alice", "~");
+    defer gpa.free(p1);
+    try std.testing.expectEqualStrings("/Users/alice", p1);
+
+    const p2 = try expandHomeWithBaseAlloc(gpa, "/Users/alice", "~/.config/beacon/controller.key");
+    defer gpa.free(p2);
+    const expected_p2 = try std.fs.path.join(gpa, &.{ "/Users/alice", ".config/beacon/controller.key" });
+    defer gpa.free(expected_p2);
+    try std.testing.expectEqualStrings(expected_p2, p2);
+
+    const p3 = try expandHomeWithBaseAlloc(gpa, "/Users/alice", "/etc/beacon/beacond.zon");
+    defer gpa.free(p3);
+    try std.testing.expectEqualStrings("/etc/beacon/beacond.zon", p3);
+
+    const p4 = try expandHomeWithBaseAlloc(gpa, "/Users/alice", "rel/path");
+    defer gpa.free(p4);
+    try std.testing.expectEqualStrings("rel/path", p4);
+
+    const p5 = try expandHomeWithBaseAlloc(gpa, null, "~/controller.pub");
+    defer gpa.free(p5);
+    try std.testing.expectEqualStrings("~/controller.pub", p5);
+}

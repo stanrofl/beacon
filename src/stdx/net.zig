@@ -26,6 +26,92 @@ pub fn stripHostBrackets(host: []const u8) []const u8 {
     return trimmed;
 }
 
+pub const HostPort = struct {
+    host: []const u8,
+    port: u16,
+    has_explicit_port: bool,
+};
+
+pub const ParseHostPortError = error{
+    InvalidAddress,
+    InvalidPort,
+};
+
+/// Parses `<host>`, `<host>:<port>`, `[<ipv6>]`, or `[<ipv6>]:<port>` using `default_port` when omitted.
+/// Bare IPv6 literals (two or more colons without brackets) are returned with `default_port`.
+pub fn parseHostPort(spec: []const u8, default_port: u16) ParseHostPortError!HostPort {
+    const trimmed = std.mem.trim(u8, spec, " \t\r\n");
+    if (trimmed.len == 0) return error.InvalidAddress;
+
+    if (trimmed[0] == '[') {
+        const close_idx = std.mem.findScalar(u8, trimmed, ']') orelse return error.InvalidAddress;
+        const host = std.mem.trim(u8, trimmed[1..close_idx], " \t");
+        if (host.len == 0) return error.InvalidAddress;
+        const rest = trimmed[close_idx + 1 ..];
+        if (rest.len == 0) {
+            return .{ .host = host, .port = default_port, .has_explicit_port = false };
+        }
+        if (rest[0] != ':') return error.InvalidAddress;
+        const port_str = rest[1..];
+        if (port_str.len == 0) return error.InvalidPort;
+        const port = std.fmt.parseInt(u16, port_str, 10) catch return error.InvalidPort;
+        if (port == 0) return error.InvalidPort;
+        return .{ .host = host, .port = port, .has_explicit_port = true };
+    }
+
+    var colon_count: usize = 0;
+    var first_colon: usize = 0;
+    for (trimmed, 0..) |c, idx| {
+        if (c == ':') {
+            if (colon_count == 0) first_colon = idx;
+            colon_count += 1;
+        }
+    }
+
+    if (colon_count == 0) {
+        return .{ .host = trimmed, .port = default_port, .has_explicit_port = false };
+    }
+    if (colon_count == 1) {
+        const host = std.mem.trim(u8, trimmed[0..first_colon], " \t");
+        const port_str = trimmed[first_colon + 1 ..];
+        if (port_str.len == 0) return error.InvalidPort;
+        const port = std.fmt.parseInt(u16, port_str, 10) catch return error.InvalidPort;
+        if (port == 0) return error.InvalidPort;
+        return .{ .host = host, .port = port, .has_explicit_port = true };
+    }
+    // 2+ colons without brackets: treat as bare IPv6 literal.
+    return .{ .host = trimmed, .port = default_port, .has_explicit_port = false };
+}
+
+/// Returns true if `host` refers to localhost or a loopback IP (`127.0.0.0/8`, `::1`, `::ffff:127.x.x.x`).
+pub fn isLoopbackHost(host: []const u8) bool {
+    const clean = stripHostBrackets(host);
+    if (clean.len == 0) return false;
+    if (std.ascii.eqlIgnoreCase(clean, "localhost")) return true;
+    const addr = std.Io.net.IpAddress.parse(clean, 0) catch return false;
+    return switch (addr) {
+        .ip4 => |ip4| ip4.bytes[0] == 127,
+        .ip6 => |ip6| blk: {
+            const loopback_v6 = [_]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1 };
+            if (std.mem.eql(u8, &ip6.bytes, &loopback_v6)) break :blk true;
+            if (std.Io.net.Ip4Address.fromIp6(ip6)) |mapped| {
+                break :blk mapped.bytes[0] == 127;
+            }
+            break :blk false;
+        },
+    };
+}
+
+/// Heuristic indicating whether `spec` looks like an ad-hoc network target rather than a saved node ID.
+pub fn looksLikeDirectAddress(spec: []const u8) bool {
+    const trimmed = std.mem.trim(u8, spec, " \t\r\n");
+    if (trimmed.len == 0) return false;
+    if (std.mem.findAny(u8, trimmed, "@:[") != null) return true;
+    if (std.ascii.eqlIgnoreCase(trimmed, "localhost")) return true;
+    if (std.Io.net.IpAddress.parse(trimmed, 0)) |_| return true else |_| {}
+    return false;
+}
+
 /// Resolves an IP literal (including bracketed IPv6) or hostname into a concrete `IpAddress`.
 fn resolveBindAddress(io: std.Io, host: []const u8, port: u16) !std.Io.net.IpAddress {
     const clean = stripHostBrackets(host);
@@ -602,6 +688,64 @@ test "isUnspecifiedAddress detects wildcard IPv4, IPv6, and IPv4-mapped IPv6 for
     try std.testing.expect(!isUnspecifiedAddress(try std.Io.net.IpAddress.parse("::1", 9470)));
     try std.testing.expectEqualStrings("::1", stripHostBrackets(" [::1] "));
     try std.testing.expectEqualStrings("localhost", stripHostBrackets("localhost"));
+}
+
+test "parseHostPort, isLoopbackHost, and looksLikeDirectAddress handle IPv4, IPv6, ports, and errors" {
+    const p1 = try parseHostPort("127.0.0.1", 9470);
+    try std.testing.expectEqualStrings("127.0.0.1", p1.host);
+    try std.testing.expectEqual(@as(u16, 9470), p1.port);
+    try std.testing.expect(!p1.has_explicit_port);
+
+    const p2 = try parseHostPort("100.64.0.10:9500", 9470);
+    try std.testing.expectEqualStrings("100.64.0.10", p2.host);
+    try std.testing.expectEqual(@as(u16, 9500), p2.port);
+    try std.testing.expect(p2.has_explicit_port);
+
+    const p3 = try parseHostPort("[::1]:9471", 9470);
+    try std.testing.expectEqualStrings("::1", p3.host);
+    try std.testing.expectEqual(@as(u16, 9471), p3.port);
+    try std.testing.expect(p3.has_explicit_port);
+
+    const p4 = try parseHostPort("[::1]", 9470);
+    try std.testing.expectEqualStrings("::1", p4.host);
+    try std.testing.expectEqual(@as(u16, 9470), p4.port);
+    try std.testing.expect(!p4.has_explicit_port);
+
+    const p5 = try parseHostPort("::1", 9470);
+    try std.testing.expectEqualStrings("::1", p5.host);
+    try std.testing.expectEqual(@as(u16, 9470), p5.port);
+    try std.testing.expect(!p5.has_explicit_port);
+
+    const p6 = try parseHostPort(":9470", 9470);
+    try std.testing.expectEqualStrings("", p6.host);
+    try std.testing.expectEqual(@as(u16, 9470), p6.port);
+    try std.testing.expect(p6.has_explicit_port);
+
+    try std.testing.expectError(error.InvalidAddress, parseHostPort("   ", 9470));
+    try std.testing.expectError(error.InvalidAddress, parseHostPort("[::1", 9470));
+    try std.testing.expectError(error.InvalidAddress, parseHostPort("[]", 9470));
+    try std.testing.expectError(error.InvalidAddress, parseHostPort("[::1]extra", 9470));
+    try std.testing.expectError(error.InvalidPort, parseHostPort("127.0.0.1:0", 9470));
+    try std.testing.expectError(error.InvalidPort, parseHostPort("127.0.0.1:70000", 9470));
+    try std.testing.expectError(error.InvalidPort, parseHostPort("127.0.0.1:abc", 9470));
+    try std.testing.expectError(error.InvalidPort, parseHostPort("127.0.0.1:", 9470));
+    try std.testing.expectError(error.InvalidPort, parseHostPort("[::1]:0", 9470));
+
+    try std.testing.expect(isLoopbackHost("127.0.0.1"));
+    try std.testing.expect(isLoopbackHost("127.0.1.1"));
+    try std.testing.expect(isLoopbackHost("localhost"));
+    try std.testing.expect(isLoopbackHost("LOCALHOST"));
+    try std.testing.expect(isLoopbackHost("::1"));
+    try std.testing.expect(isLoopbackHost("[::1]"));
+    try std.testing.expect(!isLoopbackHost("100.64.0.10"));
+    try std.testing.expect(!isLoopbackHost("ubuntu-1"));
+
+    try std.testing.expect(looksLikeDirectAddress("127.0.0.1"));
+    try std.testing.expect(looksLikeDirectAddress("mac@127.0.0.1"));
+    try std.testing.expect(looksLikeDirectAddress("ubuntu-1:9470"));
+    try std.testing.expect(looksLikeDirectAddress("[::1]"));
+    try std.testing.expect(looksLikeDirectAddress("localhost"));
+    try std.testing.expect(!looksLikeDirectAddress("ubuntu-1"));
 }
 
 test "readExact returns ConnectionTimedOut on SO_RCVTIMEO without panicking and readExactDeadline blocks slowloris" {

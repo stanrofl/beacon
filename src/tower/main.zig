@@ -21,8 +21,17 @@ const WorkerJob = struct {
     out: *NodeResult,
 };
 
-const LoadedAuth = struct {
-    inv: config.InventoryConfig,
+const TargetOpts = struct {
+    inv_path: ?[]const u8 = null,
+    key_path: ?[]const u8 = null,
+    target: ?[]const u8 = null,
+    host: ?[]const u8 = null,
+    selector: ?[]const u8 = null,
+};
+
+const ResolvedTargets = struct {
+    nodes: []const config.NodeEntry,
+    timeout_ms: u32,
     key_pair: proto.auth.Ed25519.KeyPair,
 };
 
@@ -85,6 +94,8 @@ pub fn main(init: std.process.Init) !void {
         return;
     } else if (std.mem.eql(u8, subcmd, "keygen")) {
         try runKeygen(io, arena, init.environ_map, args[2..]);
+    } else if (std.mem.eql(u8, subcmd, "node") or std.mem.eql(u8, subcmd, "nodes")) {
+        try runNode(io, gpa, arena, init.environ_map, args[2..]);
     } else if (std.mem.eql(u8, subcmd, "health")) {
         try runHealth(io, gpa, arena, init.environ_map, args[2..]);
     } else if (std.mem.eql(u8, subcmd, "exec")) {
@@ -100,41 +111,127 @@ pub fn main(init: std.process.Init) !void {
     }
 }
 
-fn loadInventoryAndKey(
+fn findExistingInventoryPath(
     io: std.Io,
-    gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     environ_map: *const std.process.Environ.Map,
-    inv_path_opt: ?[]const u8,
-    key_path_opt: ?[]const u8,
-) !LoadedAuth {
-    const inv_path = inv_path_opt orelse blk: {
-        if (stdx.fs.fileExists(io, "inventory.zon")) break :blk "inventory.zon";
-        const cfg_dir = stdx.fs.defaultConfigDirAlloc(arena, environ_map) catch {
-            fatal(io, "inventory.zon not found in current directory and HOME/APPDATA unavailable", .{});
-        };
-        break :blk try std.fs.path.join(arena, &.{ cfg_dir, "inventory.zon" });
-    };
+) !?[]const u8 {
+    if (stdx.fs.fileExists(io, "inventory.zon")) return "inventory.zon";
+    const cfg_dir = stdx.fs.defaultConfigDirAlloc(arena, environ_map) catch return null;
+    const candidate = try std.fs.path.join(arena, &.{ cfg_dir, "inventory.zon" });
+    if (stdx.fs.fileExists(io, candidate)) return candidate;
+    return null;
+}
 
-    const inv = config.loadInventory(io, gpa, arena, inv_path) catch |err| {
-        fatal(io, "failed to load inventory '{s}': {s}", .{ inv_path, @errorName(err) });
-    };
-
-    const key_path = key_path_opt orelse inv.controller_key_path orelse blk: {
+fn loadControllerKeyPair(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    explicit_key_path: ?[]const u8,
+    inv_key_path: ?[]const u8,
+) !proto.auth.Ed25519.KeyPair {
+    const raw_key_path = explicit_key_path orelse inv_key_path orelse blk: {
         const cfg_dir = stdx.fs.defaultConfigDirAlloc(arena, environ_map) catch {
             fatal(io, "controller.key path not configured and HOME/APPDATA unavailable", .{});
         };
         break :blk try std.fs.path.join(arena, &.{ cfg_dir, "controller.key" });
     };
+    const key_path = try stdx.fs.expandHomeAlloc(arena, environ_map, raw_key_path);
 
     const key_hex = stdx.fs.readFileAllocZ(io, arena, key_path, 4096) catch |err| {
+        if (err == error.FileNotFound) {
+            fatal(io, "controller key '{s}' not found (run `tower keygen` to create one)", .{key_path});
+        }
         fatal(io, "failed to read controller key '{s}': {s}", .{ key_path, @errorName(err) });
     };
-    const key_pair = proto.auth.decodeKeyPairHex(key_hex) catch |err| {
+    return proto.auth.decodeKeyPairHex(key_hex) catch |err| {
         fatal(io, "invalid controller key '{s}': {s}", .{ key_path, @errorName(err) });
     };
+}
 
-    return .{ .inv = inv, .key_pair = key_pair };
+fn resolveTargetsAndKey(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    opts: TargetOpts,
+) !ResolvedTargets {
+    var nodes: []const config.NodeEntry = &.{};
+    var timeout_ms: u32 = config.default_timeout_ms;
+    var inv_key_path: ?[]const u8 = null;
+
+    if (opts.host) |host_spec| {
+        if (opts.selector != null) {
+            fatal(io, "cannot combine --host with --selector", .{});
+        }
+        const explicit_id: ?[]const u8 = if (opts.target) |t|
+            (if (std.mem.eql(u8, t, "all")) null else t)
+        else
+            null;
+        const node = config.parseDirectTargetAlloc(io, arena, host_spec, explicit_id) catch |err| {
+            fatal(io, "invalid --host '{s}': {s}", .{ host_spec, @errorName(err) });
+        };
+        const single = try arena.alloc(config.NodeEntry, 1);
+        single[0] = node;
+        nodes = single;
+    } else if (opts.target != null and std.mem.findScalar(u8, opts.target.?, '@') != null) {
+        if (opts.selector != null) {
+            fatal(io, "cannot combine direct target with --selector", .{});
+        }
+        const node = config.parseDirectTargetAlloc(io, arena, opts.target.?, null) catch |err| {
+            fatal(io, "invalid direct target '{s}': {s}", .{ opts.target.?, @errorName(err) });
+        };
+        const single = try arena.alloc(config.NodeEntry, 1);
+        single[0] = node;
+    } else if (opts.inv_path) |raw_inv_path| {
+        const inv_path = try stdx.fs.expandHomeAlloc(arena, environ_map, raw_inv_path);
+        const inv = config.loadInventory(io, gpa, arena, inv_path) catch |err| {
+            fatal(io, "failed to load inventory '{s}': {s}", .{ inv_path, @errorName(err) });
+        };
+        nodes = config.selectNodesAlloc(arena, inv.nodes, opts.target, opts.selector) catch |err| {
+            fatal(io, "node selection failed: {s}", .{@errorName(err)});
+        };
+        timeout_ms = inv.timeout_ms;
+        inv_key_path = inv.controller_key_path;
+    } else if (try findExistingInventoryPath(io, arena, environ_map)) |inv_path| {
+        const inv = config.loadInventory(io, gpa, arena, inv_path) catch |err| {
+            fatal(io, "failed to load inventory '{s}': {s}", .{ inv_path, @errorName(err) });
+        };
+        if (config.selectNodesAlloc(arena, inv.nodes, opts.target, opts.selector)) |matched| {
+            nodes = matched;
+            timeout_ms = inv.timeout_ms;
+            inv_key_path = inv.controller_key_path;
+        } else |err| {
+            if (err == error.NoMatchingNodes and opts.selector == null and opts.target != null and stdx.net.looksLikeDirectAddress(opts.target.?)) {
+                const node = config.parseDirectTargetAlloc(io, arena, opts.target.?, null) catch |derr| {
+                    fatal(io, "invalid direct target '{s}': {s}", .{ opts.target.?, @errorName(derr) });
+                };
+                const single = try arena.alloc(config.NodeEntry, 1);
+                single[0] = node;
+                nodes = single;
+                timeout_ms = inv.timeout_ms;
+                inv_key_path = inv.controller_key_path;
+            } else {
+                fatal(io, "node selection failed: {s}", .{@errorName(err)});
+            }
+        }
+    } else if (opts.target != null and !std.mem.eql(u8, opts.target.?, "all") and opts.selector == null) {
+        const node = config.parseDirectTargetAlloc(io, arena, opts.target.?, null) catch |err| {
+            fatal(io, "invalid direct target '{s}': {s}", .{ opts.target.?, @errorName(err) });
+        };
+        const single = try arena.alloc(config.NodeEntry, 1);
+        single[0] = node;
+        nodes = single;
+    } else {
+        fatal(io, "no inventory found (checked ./inventory.zon and ~/.config/beacon/inventory.zon); add a node with `tower node add <id> <host>` or target directly with `-t <id>@<host>` / `-H <host>`", .{});
+    }
+
+    const key_pair = try loadControllerKeyPair(io, arena, environ_map, opts.key_path, inv_key_path);
+    return .{
+        .nodes = nodes,
+        .timeout_ms = timeout_ms,
+        .key_pair = key_pair,
+    };
 }
 
 fn runKeygen(
@@ -214,6 +311,15 @@ fn runKeygen(
         \\  pubkey_hex: {s}
         \\
     , .{ prefix, pk_hex[0..16], key_path, pub_path, pk_hex[0..64] });
+    if (std.mem.eql(u8, prefix, "controller")) {
+        try w.interface.print(
+            \\
+            \\Quick start (no config file needed):
+            \\  beacond -k {s}
+            \\  tower health -t 127.0.0.1
+            \\
+        , .{pub_path});
+    }
     try w.interface.flush();
 }
 
@@ -227,6 +333,7 @@ fn runHealth(
     var inv_path_opt: ?[]const u8 = null;
     var key_path_opt: ?[]const u8 = null;
     var target_opt: ?[]const u8 = null;
+    var host_opt: ?[]const u8 = null;
     var selector_opt: ?[]const u8 = null;
     var json_out = false;
 
@@ -243,8 +350,12 @@ fn runHealth(
             key_path_opt = args[i];
         } else if (std.mem.eql(u8, arg, "--target") or std.mem.eql(u8, arg, "-t")) {
             i += 1;
-            if (i >= args.len) fatal(io, "missing node ID after {s}", .{arg});
+            if (i >= args.len) fatal(io, "missing node ID or host after {s}", .{arg});
             target_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--host") or std.mem.eql(u8, arg, "-H")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing host[:port] after {s}", .{arg});
+            host_opt = args[i];
         } else if (std.mem.eql(u8, arg, "--selector") or std.mem.eql(u8, arg, "-l")) {
             i += 1;
             if (i >= args.len) fatal(io, "missing selector after {s}", .{arg});
@@ -252,17 +363,18 @@ fn runHealth(
         } else if (std.mem.eql(u8, arg, "--json")) {
             json_out = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            var buf: [512]u8 = undefined;
+            var buf: [640]u8 = undefined;
             var w = std.Io.File.stdout().writer(io, &buf);
             try w.interface.writeAll(
                 \\Usage: tower health [options]
                 \\
                 \\Options:
-                \\  -i, --inventory <path>   Path to inventory.zon
-                \\  -k, --key <path>         Path to controller.key
-                \\  -t, --target <node|all>  Query a specific node ID or all nodes
-                \\  -l, --selector <k=v,...> Filter nodes by comma-separated labels
-                \\      --json               Output machine-readable JSON
+                \\  -i, --inventory <path>       Path to inventory.zon
+                \\  -k, --key <path>             Path to controller.key
+                \\  -t, --target <node|id@host>  Target node ID, direct <id>@<host[:port]>, or all
+                \\  -H, --host <host[:port]>     Connect directly without inventory.zon
+                \\  -l, --selector <k=v,...>     Filter nodes by comma-separated labels
+                \\      --json                   Output machine-readable JSON
                 \\
             );
             try w.interface.flush();
@@ -272,13 +384,15 @@ fn runHealth(
         }
     }
 
-    const loaded = try loadInventoryAndKey(io, gpa, arena, environ_map, inv_path_opt, key_path_opt);
-    const inv = loaded.inv;
-    const key_pair = loaded.key_pair;
-
-    const selected = config.selectNodesAlloc(arena, inv.nodes, target_opt, selector_opt) catch |err| {
-        fatal(io, "node selection failed: {s}", .{@errorName(err)});
-    };
+    const resolved = try resolveTargetsAndKey(io, gpa, arena, environ_map, .{
+        .inv_path = inv_path_opt,
+        .key_path = key_path_opt,
+        .target = target_opt,
+        .host = host_opt,
+        .selector = selector_opt,
+    });
+    const selected = resolved.nodes;
+    const key_pair = resolved.key_pair;
 
     const results = try arena.alloc(NodeResult, selected.len);
     const slot_arenas = try arena.alloc(std.heap.ArenaAllocator, selected.len);
@@ -307,7 +421,7 @@ fn runHealth(
                 .slot_arena = &slot_arenas[idx],
                 .key_pair = key_pair,
                 .node = selected[idx],
-                .timeout_ms = inv.timeout_ms,
+                .timeout_ms = resolved.timeout_ms,
                 .out = &results[idx],
             };
             threads[j] = std.Thread.spawn(.{}, queryNode, .{job}) catch null;
@@ -638,6 +752,7 @@ fn runExec(
     var inv_path_opt: ?[]const u8 = null;
     var key_path_opt: ?[]const u8 = null;
     var target_opt: ?[]const u8 = null;
+    var host_opt: ?[]const u8 = null;
     var selector_opt: ?[]const u8 = null;
     var cwd_opt: ?[]const u8 = null;
     var timeout_sec: u32 = 0;
@@ -662,8 +777,12 @@ fn runExec(
             key_path_opt = args[i];
         } else if (std.mem.eql(u8, arg, "--target") or std.mem.eql(u8, arg, "-t")) {
             i += 1;
-            if (i >= args.len) fatal(io, "missing node ID after {s}", .{arg});
+            if (i >= args.len) fatal(io, "missing node ID or host after {s}", .{arg});
             target_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--host") or std.mem.eql(u8, arg, "-H")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing host[:port] after {s}", .{arg});
+            host_opt = args[i];
         } else if (std.mem.eql(u8, arg, "--selector") or std.mem.eql(u8, arg, "-l")) {
             i += 1;
             if (i >= args.len) fatal(io, "missing selector after {s}", .{arg});
@@ -690,13 +809,14 @@ fn runExec(
                 \\Usage: tower exec [options] -- <command> [args...]
                 \\
                 \\Options:
-                \\  -i, --inventory <path>   Path to inventory.zon
-                \\  -k, --key <path>         Path to controller.key
-                \\  -t, --target <node|all>  Execute on a specific node ID or all nodes
-                \\  -l, --selector <k=v,...> Filter nodes by comma-separated labels
-                \\      --cwd <dir>          Working directory on the remote node
-                \\      --timeout <sec>      Kill remote command tree after <sec> seconds
-                \\      --json               Buffer output and emit structured JSON
+                \\  -i, --inventory <path>       Path to inventory.zon
+                \\  -k, --key <path>             Path to controller.key
+                \\  -t, --target <node|id@host>  Target node ID, direct <id>@<host[:port]>, or all
+                \\  -H, --host <host[:port]>     Connect directly without inventory.zon
+                \\  -l, --selector <k=v,...>     Filter nodes by comma-separated labels
+                \\      --cwd <dir>              Working directory on the remote node
+                \\      --timeout <sec>          Kill remote command tree after <sec> seconds
+                \\      --json                   Buffer output and emit structured JSON
                 \\
             );
             try w.interface.flush();
@@ -710,13 +830,15 @@ fn runExec(
         fatal(io, "missing command after `--` (try `tower exec --help`)", .{});
     }
 
-    const loaded = try loadInventoryAndKey(io, gpa, arena, environ_map, inv_path_opt, key_path_opt);
-    const inv = loaded.inv;
-    const key_pair = loaded.key_pair;
-
-    const selected = config.selectNodesAlloc(arena, inv.nodes, target_opt, selector_opt) catch |err| {
-        fatal(io, "node selection failed: {s}", .{@errorName(err)});
-    };
+    const resolved = try resolveTargetsAndKey(io, gpa, arena, environ_map, .{
+        .inv_path = inv_path_opt,
+        .key_path = key_path_opt,
+        .target = target_opt,
+        .host = host_opt,
+        .selector = selector_opt,
+    });
+    const selected = resolved.nodes;
+    const key_pair = resolved.key_pair;
 
     const params_json = try proto.rpc.encodeJsonAlloc(arena, proto.rpc.ExecRunParams{
         .argv = cmd_argv,
@@ -756,7 +878,7 @@ fn runExec(
                 .slot_arena = &slot_arenas[idx],
                 .key_pair = key_pair,
                 .node = selected[idx],
-                .connect_timeout_ms = inv.timeout_ms,
+                .connect_timeout_ms = resolved.timeout_ms,
                 .exec_timeout_sec = timeout_sec,
                 .params_json = params_json,
                 .mode = mode,
@@ -1314,6 +1436,7 @@ fn runContainersPs(
     var inv_path_opt: ?[]const u8 = null;
     var key_path_opt: ?[]const u8 = null;
     var target_opt: ?[]const u8 = null;
+    var host_opt: ?[]const u8 = null;
     var selector_opt: ?[]const u8 = null;
     var all = false;
     var json_out = false;
@@ -1331,8 +1454,12 @@ fn runContainersPs(
             key_path_opt = args[i];
         } else if (std.mem.eql(u8, arg, "--target") or std.mem.eql(u8, arg, "-t")) {
             i += 1;
-            if (i >= args.len) fatal(io, "missing node ID after {s}", .{arg});
+            if (i >= args.len) fatal(io, "missing node ID or host after {s}", .{arg});
             target_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--host") or std.mem.eql(u8, arg, "-H")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing host[:port] after {s}", .{arg});
+            host_opt = args[i];
         } else if (std.mem.eql(u8, arg, "--selector") or std.mem.eql(u8, arg, "-l")) {
             i += 1;
             if (i >= args.len) fatal(io, "missing selector after {s}", .{arg});
@@ -1342,18 +1469,19 @@ fn runContainersPs(
         } else if (std.mem.eql(u8, arg, "--json")) {
             json_out = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            var buf: [512]u8 = undefined;
+            var buf: [640]u8 = undefined;
             var w = std.Io.File.stdout().writer(io, &buf);
             try w.interface.writeAll(
                 \\Usage: tower containers ps [options]
                 \\
                 \\Options:
-                \\  -i, --inventory <path>   Path to inventory.zon
-                \\  -k, --key <path>         Path to controller.key
-                \\  -t, --target <node|all>  Query a specific node ID or all nodes
-                \\  -l, --selector <k=v,...> Filter nodes by comma-separated labels
-                \\  -a, --all                Include stopped/exited containers
-                \\      --json               Output machine-readable JSON
+                \\  -i, --inventory <path>       Path to inventory.zon
+                \\  -k, --key <path>             Path to controller.key
+                \\  -t, --target <node|id@host>  Target node ID, direct <id>@<host[:port]>, or all
+                \\  -H, --host <host[:port]>     Connect directly without inventory.zon
+                \\  -l, --selector <k=v,...>     Filter nodes by comma-separated labels
+                \\  -a, --all                    Include stopped/exited containers
+                \\      --json                   Output machine-readable JSON
                 \\
             );
             try w.interface.flush();
@@ -1363,10 +1491,14 @@ fn runContainersPs(
         }
     }
 
-    const loaded = try loadInventoryAndKey(io, gpa, arena, environ_map, inv_path_opt, key_path_opt);
-    const selected = config.selectNodesAlloc(arena, loaded.inv.nodes, target_opt, selector_opt) catch |err| {
-        fatal(io, "node selection failed: {s}", .{@errorName(err)});
-    };
+    const resolved = try resolveTargetsAndKey(io, gpa, arena, environ_map, .{
+        .inv_path = inv_path_opt,
+        .key_path = key_path_opt,
+        .target = target_opt,
+        .host = host_opt,
+        .selector = selector_opt,
+    });
+    const selected = resolved.nodes;
     const params_json = try proto.rpc.encodeJsonAlloc(arena, proto.rpc.ContainersListParams{ .all = all });
 
     const Outcome = UnaryOutcome(proto.rpc.ContainersListResponse);
@@ -1412,9 +1544,9 @@ fn runContainersPs(
             const job: PsJob = .{
                 .io = io,
                 .slot_arena = &slot_arenas[idx],
-                .key_pair = loaded.key_pair,
+                .key_pair = resolved.key_pair,
                 .node = selected[idx],
-                .timeout_ms = loaded.inv.timeout_ms,
+                .timeout_ms = resolved.timeout_ms,
                 .params_json = params_json,
                 .out = &results[idx],
             };
@@ -1536,6 +1668,7 @@ fn runContainersAction(
     var inv_path_opt: ?[]const u8 = null;
     var key_path_opt: ?[]const u8 = null;
     var target_opt: ?[]const u8 = null;
+    var host_opt: ?[]const u8 = null;
     var selector_opt: ?[]const u8 = null;
     var timeout_opt: ?u32 = null;
     var json_out = false;
@@ -1554,8 +1687,12 @@ fn runContainersAction(
             key_path_opt = args[i];
         } else if (std.mem.eql(u8, arg, "--target") or std.mem.eql(u8, arg, "-t")) {
             i += 1;
-            if (i >= args.len) fatal(io, "missing node ID after {s}", .{arg});
+            if (i >= args.len) fatal(io, "missing node ID or host after {s}", .{arg});
             target_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--host") or std.mem.eql(u8, arg, "-H")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing host[:port] after {s}", .{arg});
+            host_opt = args[i];
         } else if (std.mem.eql(u8, arg, "--selector") or std.mem.eql(u8, arg, "-l")) {
             i += 1;
             if (i >= args.len) fatal(io, "missing selector after {s}", .{arg});
@@ -1569,18 +1706,19 @@ fn runContainersAction(
         } else if (std.mem.eql(u8, arg, "--json")) {
             json_out = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            var buf: [512]u8 = undefined;
+            var buf: [640]u8 = undefined;
             var w = std.Io.File.stdout().writer(io, &buf);
             try w.interface.print(
                 \\Usage: tower containers {s} [options] <container_id_or_name>
                 \\
                 \\Options:
-                \\  -i, --inventory <path>   Path to inventory.zon
-                \\  -k, --key <path>         Path to controller.key
-                \\  -t, --target <node|all>  Target a specific node ID or all nodes
-                \\  -l, --selector <k=v,...> Filter nodes by comma-separated labels
-                \\      --timeout <sec>      Graceful stop/restart timeout (0..300)
-                \\      --json               Output machine-readable JSON
+                \\  -i, --inventory <path>       Path to inventory.zon
+                \\  -k, --key <path>             Path to controller.key
+                \\  -t, --target <node|id@host>  Target node ID, direct <id>@<host[:port]>, or all
+                \\  -H, --host <host[:port]>     Connect directly without inventory.zon
+                \\  -l, --selector <k=v,...>     Filter nodes by comma-separated labels
+                \\      --timeout <sec>          Graceful stop/restart timeout (0..300)
+                \\      --json                   Output machine-readable JSON
                 \\
             , .{action});
             try w.interface.flush();
@@ -1594,10 +1732,14 @@ fn runContainersAction(
     }
 
     const container_id = container_id_opt orelse fatal(io, "missing container ID or name", .{});
-    const loaded = try loadInventoryAndKey(io, gpa, arena, environ_map, inv_path_opt, key_path_opt);
-    const selected = config.selectNodesAlloc(arena, loaded.inv.nodes, target_opt, selector_opt) catch |err| {
-        fatal(io, "node selection failed: {s}", .{@errorName(err)});
-    };
+    const resolved = try resolveTargetsAndKey(io, gpa, arena, environ_map, .{
+        .inv_path = inv_path_opt,
+        .key_path = key_path_opt,
+        .target = target_opt,
+        .host = host_opt,
+        .selector = selector_opt,
+    });
+    const selected = resolved.nodes;
 
     const params_json = try proto.rpc.encodeJsonAlloc(arena, proto.rpc.ContainersActionParams{
         .id = container_id,
@@ -1605,9 +1747,9 @@ fn runContainersAction(
         .timeout_sec = timeout_opt,
     });
     const rpc_timeout_ms: u32 = if (timeout_opt) |t|
-        @max(loaded.inv.timeout_ms, (t + 10) * 1000)
+        @max(resolved.timeout_ms, (t + 10) * 1000)
     else
-        @max(loaded.inv.timeout_ms, 15_000);
+        @max(resolved.timeout_ms, 15_000);
 
     const Outcome = UnaryOutcome(proto.rpc.ContainersActionResponse);
     const results = try arena.alloc(Outcome, selected.len);
@@ -1652,7 +1794,7 @@ fn runContainersAction(
             const job: ActionJob = .{
                 .io = io,
                 .slot_arena = &slot_arenas[idx],
-                .key_pair = loaded.key_pair,
+                .key_pair = resolved.key_pair,
                 .node = selected[idx],
                 .timeout_ms = rpc_timeout_ms,
                 .params_json = params_json,
@@ -1724,6 +1866,7 @@ fn runContainersLogs(
     var inv_path_opt: ?[]const u8 = null;
     var key_path_opt: ?[]const u8 = null;
     var target_opt: ?[]const u8 = null;
+    var host_opt: ?[]const u8 = null;
     var selector_opt: ?[]const u8 = null;
     var tail_opt: ?u32 = 100;
     var follow = false;
@@ -1743,8 +1886,12 @@ fn runContainersLogs(
             key_path_opt = args[i];
         } else if (std.mem.eql(u8, arg, "--target") or std.mem.eql(u8, arg, "-t")) {
             i += 1;
-            if (i >= args.len) fatal(io, "missing node ID after {s}", .{arg});
+            if (i >= args.len) fatal(io, "missing node ID or host after {s}", .{arg});
             target_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--host") or std.mem.eql(u8, arg, "-H")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing host[:port] after {s}", .{arg});
+            host_opt = args[i];
         } else if (std.mem.eql(u8, arg, "--selector") or std.mem.eql(u8, arg, "-l")) {
             i += 1;
             if (i >= args.len) fatal(io, "missing selector after {s}", .{arg});
@@ -1752,7 +1899,7 @@ fn runContainersLogs(
         } else if (std.mem.eql(u8, arg, "--tail")) {
             i += 1;
             if (i >= args.len) fatal(io, "missing count or 'all' after --tail", .{});
-            if (std.mem.eql(u8, args[i], "all")) {
+            if (std.mem.eql(u8, arg, "all")) {
                 tail_opt = null;
             } else {
                 const n = std.fmt.parseInt(u32, args[i], 10) catch fatal(io, "invalid --tail value: {s}", .{args[i]});
@@ -1764,19 +1911,20 @@ fn runContainersLogs(
         } else if (std.mem.eql(u8, arg, "--timestamps")) {
             timestamps = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            var buf: [512]u8 = undefined;
+            var buf: [640]u8 = undefined;
             var w = std.Io.File.stdout().writer(io, &buf);
             try w.interface.writeAll(
                 \\Usage: tower containers logs [options] <container_id_or_name>
                 \\
                 \\Options:
-                \\  -i, --inventory <path>   Path to inventory.zon
-                \\  -k, --key <path>         Path to controller.key
-                \\  -t, --target <node>      Target node ID (must resolve to a single node)
-                \\  -l, --selector <k=v,...> Filter nodes by comma-separated labels
-                \\      --tail <N|all>       Number of trailing lines (default: 100)
-                \\  -f, --follow             Stream new log output until interrupted
-                \\      --timestamps         Include RFC3339 timestamps
+                \\  -i, --inventory <path>       Path to inventory.zon
+                \\  -k, --key <path>             Path to controller.key
+                \\  -t, --target <node|id@host>  Target node ID or direct <id>@<host[:port]>
+                \\  -H, --host <host[:port]>     Connect directly without inventory.zon
+                \\  -l, --selector <k=v,...>     Filter nodes by comma-separated labels
+                \\      --tail <N|all>           Number of trailing lines (default: 100)
+                \\  -f, --follow                 Stream new log output until interrupted
+                \\      --timestamps             Include RFC3339 timestamps
                 \\
             );
             try w.interface.flush();
@@ -1790,10 +1938,14 @@ fn runContainersLogs(
     }
 
     const container_id = container_id_opt orelse fatal(io, "missing container ID or name", .{});
-    const loaded = try loadInventoryAndKey(io, gpa, arena, environ_map, inv_path_opt, key_path_opt);
-    const selected = config.selectNodesAlloc(arena, loaded.inv.nodes, target_opt, selector_opt) catch |err| {
-        fatal(io, "node selection failed: {s}", .{@errorName(err)});
-    };
+    const resolved = try resolveTargetsAndKey(io, gpa, arena, environ_map, .{
+        .inv_path = inv_path_opt,
+        .key_path = key_path_opt,
+        .target = target_opt,
+        .host = host_opt,
+        .selector = selector_opt,
+    });
+    const selected = resolved.nodes;
     if (selected.len != 1) {
         fatal(io, "`tower containers logs` requires a single target node (use -t <node_id>; matched {d} nodes)", .{selected.len});
     }
@@ -1806,17 +1958,17 @@ fn runContainersLogs(
         .timestamps = timestamps,
     });
 
-    const stream = stdx.net.connect(io, node.host, node.port, loaded.inv.timeout_ms) catch |err| {
+    const stream = stdx.net.connect(io, node.host, node.port, resolved.timeout_ms) catch |err| {
         fatal(io, "[{s}] connect failed: {s}", .{ node.node_id, @errorName(err) });
     };
     defer stream.close(io);
 
-    stdx.net.setSendTimeout(stream.socket.handle, loaded.inv.timeout_ms);
+    stdx.net.setSendTimeout(stream.socket.handle, resolved.timeout_ms);
     stdx.net.setRecvTimeout(stream.socket.handle, if (follow) 0 else 30_000);
 
-    const req = try proto.auth.signRequestAlloc(io, arena, loaded.key_pair, node.node_id, "containers.logs", params_json);
+    const req = try proto.auth.signRequestAlloc(io, arena, resolved.key_pair, node.node_id, "containers.logs", params_json);
     const req_json = try proto.rpc.encodeJsonAlloc(arena, req);
-    const logs_write_deadline = if (loaded.inv.timeout_ms > 0) stdx.time.nowMonotonicMs(io) + loaded.inv.timeout_ms else 0;
+    const logs_write_deadline = if (resolved.timeout_ms > 0) stdx.time.nowMonotonicMs(io) + resolved.timeout_ms else 0;
     const logs_write_res = if (logs_write_deadline > 0)
         proto.frame.writeFrameDeadline(io, stream, .request, 1, req_json, logs_write_deadline)
     else
@@ -2092,6 +2244,7 @@ fn runUpdate(
     var inv_path_opt: ?[]const u8 = null;
     var key_path_opt: ?[]const u8 = null;
     var target_opt: ?[]const u8 = null;
+    var host_opt: ?[]const u8 = null;
     var selector_opt: ?[]const u8 = null;
     var manifest_url_opt: ?[]const u8 = null;
     var sig_url_opt: ?[]const u8 = null;
@@ -2112,8 +2265,12 @@ fn runUpdate(
             key_path_opt = args[i];
         } else if (std.mem.eql(u8, arg, "--target") or std.mem.eql(u8, arg, "-t")) {
             i += 1;
-            if (i >= args.len) fatal(io, "missing node ID after {s}", .{arg});
+            if (i >= args.len) fatal(io, "missing node ID or host after {s}", .{arg});
             target_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--host") or std.mem.eql(u8, arg, "-H")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing host[:port] after {s}", .{arg});
+            host_opt = args[i];
         } else if (std.mem.eql(u8, arg, "--selector") or std.mem.eql(u8, arg, "-l")) {
             i += 1;
             if (i >= args.len) fatal(io, "missing selector after {s}", .{arg});
@@ -2137,21 +2294,22 @@ fn runUpdate(
         } else if (std.mem.eql(u8, arg, "--json")) {
             json_out = true;
         } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
-            var buf: [640]u8 = undefined;
+            var buf: [768]u8 = undefined;
             var w = std.Io.File.stdout().writer(io, &buf);
             try w.interface.writeAll(
                 \\Usage: tower update [options]
                 \\
                 \\Options:
-                \\  -i, --inventory <path>     Path to inventory.zon
-                \\  -k, --key <path>           Path to controller.key
-                \\  -t, --target <node|all>    Target a specific node ID or all nodes
-                \\  -l, --selector <k=v,...>   Filter nodes by comma-separated labels
-                \\  -m, --manifest-url <url>   HTTP(S) URL of signed release manifest.json (required)
-                \\      --sig-url <url>        Optional override URL for manifest.json.sig
-                \\      --force                Allow same-version or downgrade updates
-                \\      --timeout <sec>        Per-node RPC timeout in seconds (1..3600, default: 120)
-                \\      --json                 Output machine-readable JSON
+                \\  -i, --inventory <path>       Path to inventory.zon
+                \\  -k, --key <path>             Path to controller.key
+                \\  -t, --target <node|id@host>  Target node ID, direct <id>@<host[:port]>, or all
+                \\  -H, --host <host[:port]>     Connect directly without inventory.zon
+                \\  -l, --selector <k=v,...>     Filter nodes by comma-separated labels
+                \\  -m, --manifest-url <url>     HTTP(S) URL of signed release manifest.json (required)
+                \\      --sig-url <url>          Optional override URL for manifest.json.sig
+                \\      --force                  Allow same-version or downgrade updates
+                \\      --timeout <sec>          Per-node RPC timeout in seconds (1..3600, default: 120)
+                \\      --json                   Output machine-readable JSON
                 \\
             );
             try w.interface.flush();
@@ -2171,17 +2329,21 @@ fn runUpdate(
         };
     }
 
-    const loaded = try loadInventoryAndKey(io, gpa, arena, environ_map, inv_path_opt, key_path_opt);
-    const selected = config.selectNodesAlloc(arena, loaded.inv.nodes, target_opt, selector_opt) catch |err| {
-        fatal(io, "node selection failed: {s}", .{@errorName(err)});
-    };
+    const resolved = try resolveTargetsAndKey(io, gpa, arena, environ_map, .{
+        .inv_path = inv_path_opt,
+        .key_path = key_path_opt,
+        .target = target_opt,
+        .host = host_opt,
+        .selector = selector_opt,
+    });
+    const selected = resolved.nodes;
 
     const params_json = try proto.rpc.encodeJsonAlloc(arena, proto.rpc.AgentUpdateParams{
         .manifest_url = manifest_url,
         .sig_url = sig_url_opt,
         .force = force,
     });
-    const recv_timeout_ms: u32 = @max(loaded.inv.timeout_ms, timeout_sec * 1000);
+    const recv_timeout_ms: u32 = @max(resolved.timeout_ms, timeout_sec * 1000);
 
     const Outcome = UnaryOutcome(proto.rpc.AgentUpdateResponse);
     const results = try arena.alloc(Outcome, selected.len);
@@ -2228,9 +2390,9 @@ fn runUpdate(
             const job: UpdateJob = .{
                 .io = io,
                 .slot_arena = &slot_arenas[idx],
-                .key_pair = loaded.key_pair,
+                .key_pair = resolved.key_pair,
                 .node = selected[idx],
-                .connect_timeout_ms = loaded.inv.timeout_ms,
+                .connect_timeout_ms = resolved.timeout_ms,
                 .recv_timeout_ms = recv_timeout_ms,
                 .params_json = params_json,
                 .out = &results[idx],
@@ -2345,14 +2507,386 @@ fn runUpdate(
     if (any_failed) std.process.exit(1);
 }
 
-fn printRootUsage(io: std.Io) !void {
+fn runNode(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    args: []const []const u8,
+) !void {
+    if (args.len == 0) {
+        try printNodeUsage(io);
+        std.process.exit(1);
+    }
+
+    const sub = args[0];
+    if (std.mem.eql(u8, sub, "--help") or std.mem.eql(u8, sub, "-h")) {
+        try printNodeUsage(io);
+        return;
+    } else if (std.mem.eql(u8, sub, "add")) {
+        try runNodeAdd(io, gpa, arena, environ_map, args[1..]);
+    } else if (std.mem.eql(u8, sub, "ls") or std.mem.eql(u8, sub, "list")) {
+        try runNodeList(io, gpa, arena, environ_map, args[1..]);
+    } else if (std.mem.eql(u8, sub, "rm") or std.mem.eql(u8, sub, "remove")) {
+        try runNodeRemove(io, gpa, arena, environ_map, args[1..]);
+    } else {
+        fatal(io, "unknown node subcommand '{s}' (try `tower node --help`)", .{sub});
+    }
+}
+
+fn resolveInventoryPathForWrite(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    inv_path_opt: ?[]const u8,
+) ![]const u8 {
+    if (inv_path_opt) |raw| {
+        return stdx.fs.expandHomeAlloc(arena, environ_map, raw);
+    }
+    if (stdx.fs.fileExists(io, "inventory.zon")) return "inventory.zon";
+    const cfg_dir = stdx.fs.defaultConfigDirAlloc(arena, environ_map) catch {
+        fatal(io, "cannot resolve default config directory (pass -i <path>)", .{});
+    };
+    return std.fs.path.join(arena, &.{ cfg_dir, "inventory.zon" });
+}
+
+fn runNodeAdd(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    args: []const []const u8,
+) !void {
+    var inv_path_opt: ?[]const u8 = null;
+    var force = false;
+    var labels_list: std.ArrayList(proto.rpc.LabelKV) = .empty;
+    var pos_count: usize = 0;
+    var node_id_opt: ?[]const u8 = null;
+    var host_spec_opt: ?[]const u8 = null;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--inventory") or std.mem.eql(u8, arg, "-i")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing path after {s}", .{arg});
+            inv_path_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--label") or std.mem.eql(u8, arg, "-l")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing k=v label after {s}", .{arg});
+            const parsed_lbls = config.parseSelectorAlloc(arena, args[i]) catch {
+                fatal(io, "invalid label '{s}' (expected key=value)", .{args[i]});
+            };
+            try labels_list.appendSlice(arena, parsed_lbls);
+        } else if (std.mem.eql(u8, arg, "--force") or std.mem.eql(u8, arg, "-f")) {
+            force = true;
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            var buf: [640]u8 = undefined;
+            var w = std.Io.File.stdout().writer(io, &buf);
+            try w.interface.writeAll(
+                \\Usage: tower node add <id> [host[:port]] [options]
+                \\
+                \\Adds or updates a node in inventory.zon (defaults to ./inventory.zon if present,
+                \\otherwise ~/.config/beacon/inventory.zon). If host is omitted, uses <id>.
+                \\
+                \\Options:
+                \\  -l, --label <k=v,...>    Attach label(s) to the node (repeatable)
+                \\  -i, --inventory <path>   Path to inventory.zon
+                \\  -f, --force              Overwrite existing node with the same ID
+                \\  -h, --help               Show this help
+                \\
+            );
+            try w.interface.flush();
+            return;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            fatal(io, "unknown node add option: {s}", .{arg});
+        } else {
+            if (pos_count == 0) {
+                node_id_opt = arg;
+            } else if (pos_count == 1) {
+                host_spec_opt = arg;
+            } else {
+                fatal(io, "unexpected extra argument: {s}", .{arg});
+            }
+            pos_count += 1;
+        }
+    }
+
+    const node_id = node_id_opt orelse fatal(io, "missing <id> (try `tower node add --help`)", .{});
+    if (node_id.len == 0 or node_id.len > 64) {
+        fatal(io, "invalid node ID '{s}' (must be 1..64 bytes)", .{node_id});
+    }
+
+    const addr_spec = host_spec_opt orelse node_id;
+    const hp = stdx.net.parseHostPort(addr_spec, config.default_port) catch |err| {
+        fatal(io, "invalid host '{s}': {s}", .{ addr_spec, @errorName(err) });
+    };
+    if (hp.host.len == 0) {
+        fatal(io, "invalid host '{s}': empty host", .{addr_spec});
+    }
+
+    const new_entry: config.NodeEntry = .{
+        .node_id = node_id,
+        .host = hp.host,
+        .port = hp.port,
+        .labels = labels_list.items,
+    };
+
+    const inv_path = try resolveInventoryPathForWrite(io, arena, environ_map, inv_path_opt);
+    var inv: config.InventoryConfig = if (stdx.fs.fileExists(io, inv_path))
+        config.loadInventory(io, gpa, arena, inv_path) catch |err| {
+            fatal(io, "failed to load inventory '{s}': {s}", .{ inv_path, @errorName(err) });
+        }
+    else
+        .{};
+
+    var updated_nodes: std.ArrayList(config.NodeEntry) = .empty;
+    var replaced = false;
+    for (inv.nodes) |existing| {
+        if (std.mem.eql(u8, existing.node_id, node_id)) {
+            if (!force) {
+                fatal(io, "node '{s}' already exists in '{s}' (use --force to update)", .{ node_id, inv_path });
+            }
+            try updated_nodes.append(arena, new_entry);
+            replaced = true;
+        } else {
+            try updated_nodes.append(arena, existing);
+        }
+    }
+    if (!replaced) {
+        try updated_nodes.append(arena, new_entry);
+    }
+    inv.nodes = updated_nodes.items;
+
+    const zon_bytes = try config.formatInventoryZonAlloc(arena, inv);
+    stdx.fs.writeFilePublic(io, inv_path, zon_bytes, true) catch |err| {
+        fatal(io, "failed to write '{s}': {s}", .{ inv_path, @errorName(err) });
+    };
+
+    var out_buf: [512]u8 = undefined;
+    var w = std.Io.File.stdout().writer(io, &out_buf);
+    const verb = if (replaced) "Updated" else "Added";
+    try w.interface.print("{s} node '{s}' ({s}:{d}) in {s}\n", .{ verb, node_id, hp.host, hp.port, inv_path });
+    try w.interface.flush();
+}
+
+fn runNodeList(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    args: []const []const u8,
+) !void {
+    var inv_path_opt: ?[]const u8 = null;
+    var json_out = false;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--inventory") or std.mem.eql(u8, arg, "-i")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing path after {s}", .{arg});
+            inv_path_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--json")) {
+            json_out = true;
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            var buf: [512]u8 = undefined;
+            var w = std.Io.File.stdout().writer(io, &buf);
+            try w.interface.writeAll(
+                \\Usage: tower node ls [options]
+                \\
+                \\Options:
+                \\  -i, --inventory <path>   Path to inventory.zon
+                \\      --json               Output machine-readable JSON
+                \\  -h, --help               Show this help
+                \\
+            );
+            try w.interface.flush();
+            return;
+        } else {
+            fatal(io, "unknown node ls option: {s}", .{arg});
+        }
+    }
+
+    const inv_path: ?[]const u8 = if (inv_path_opt) |raw|
+        try stdx.fs.expandHomeAlloc(arena, environ_map, raw)
+    else
+        try findExistingInventoryPath(io, arena, environ_map);
+
+    const nodes: []const config.NodeEntry = if (inv_path) |p| blk: {
+        const inv = config.loadInventory(io, gpa, arena, p) catch |err| {
+            fatal(io, "failed to load inventory '{s}': {s}", .{ p, @errorName(err) });
+        };
+        break :blk inv.nodes;
+    } else &.{};
+
+    if (json_out) {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        defer out.deinit();
+        try std.json.Stringify.value(nodes, .{ .whitespace = .indent_2 }, &out.writer);
+        var stdout_buf: [4096]u8 = undefined;
+        var w = std.Io.File.stdout().writer(io, &stdout_buf);
+        try w.interface.writeAll(out.written());
+        try w.interface.writeByte('\n');
+        try w.interface.flush();
+        return;
+    }
+
+    if (nodes.len == 0) {
+        var buf: [128]u8 = undefined;
+        var w = std.Io.File.stdout().writer(io, &buf);
+        try w.interface.writeAll("No nodes configured.\n");
+        try w.interface.flush();
+        return;
+    }
+
+    const NodeTableRow = struct {
+        node: []const u8,
+        address: []const u8,
+        labels: []const u8,
+    };
+    const rows = try arena.alloc(NodeTableRow, nodes.len + 1);
+    rows[0] = .{ .node = "NODE", .address = "ADDRESS", .labels = "LABELS" };
+    for (nodes, 0..) |node, idx| {
+        const addr = if (std.mem.findScalar(u8, node.host, ':') != null)
+            try std.fmt.allocPrint(arena, "[{s}]:{d}", .{ node.host, node.port })
+        else
+            try std.fmt.allocPrint(arena, "{s}:{d}", .{ node.host, node.port });
+
+        const labels_str = if (node.labels.len == 0)
+            "-"
+        else blk: {
+            var lb: std.Io.Writer.Allocating = .init(arena);
+            defer lb.deinit();
+            for (node.labels, 0..) |lbl, li| {
+                if (li > 0) try lb.writer.writeByte(',');
+                try lb.writer.print("{s}={s}", .{ lbl.key, lbl.value });
+            }
+            break :blk try arena.dupe(u8, lb.written());
+        };
+        rows[idx + 1] = .{ .node = node.node_id, .address = addr, .labels = labels_str };
+    }
+
+    var widths: [3]usize = @splat(0);
+    for (rows) |row| {
+        const cols = [_][]const u8{ row.node, row.address, row.labels };
+        for (cols, 0..) |c, ci| widths[ci] = @max(widths[ci], c.len);
+    }
+
+    var stdout_buf: [4096]u8 = undefined;
+    var w = std.Io.File.stdout().writer(io, &stdout_buf);
+    for (rows) |row| {
+        const cols = [_][]const u8{ row.node, row.address, row.labels };
+        for (cols, 0..) |c, ci| {
+            try w.interface.writeAll(c);
+            if (ci + 1 < cols.len) {
+                const pad = widths[ci] - c.len + 2;
+                for (0..pad) |_| try w.interface.writeByte(' ');
+            }
+        }
+        try w.interface.writeByte('\n');
+    }
+    try w.interface.flush();
+}
+
+fn runNodeRemove(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    args: []const []const u8,
+) !void {
+    var inv_path_opt: ?[]const u8 = null;
+    var node_id_opt: ?[]const u8 = null;
+
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--inventory") or std.mem.eql(u8, arg, "-i")) {
+            i += 1;
+            if (i >= args.len) fatal(io, "missing path after {s}", .{arg});
+            inv_path_opt = args[i];
+        } else if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            var buf: [512]u8 = undefined;
+            var w = std.Io.File.stdout().writer(io, &buf);
+            try w.interface.writeAll(
+                \\Usage: tower node rm <id> [options]
+                \\
+                \\Options:
+                \\  -i, --inventory <path>   Path to inventory.zon
+                \\  -h, --help               Show this help
+                \\
+            );
+            try w.interface.flush();
+            return;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            fatal(io, "unknown node rm option: {s}", .{arg});
+        } else {
+            if (node_id_opt != null) fatal(io, "unexpected extra argument: {s}", .{arg});
+            node_id_opt = arg;
+        }
+    }
+
+    const node_id = node_id_opt orelse fatal(io, "missing <id> (try `tower node rm --help`)", .{});
+    const inv_path = if (inv_path_opt) |raw|
+        try stdx.fs.expandHomeAlloc(arena, environ_map, raw)
+    else
+        (try findExistingInventoryPath(io, arena, environ_map)) orelse
+            fatal(io, "no inventory.zon found", .{});
+
+    var inv = config.loadInventory(io, gpa, arena, inv_path) catch |err| {
+        fatal(io, "failed to load inventory '{s}': {s}", .{ inv_path, @errorName(err) });
+    };
+
+    var kept: std.ArrayList(config.NodeEntry) = .empty;
+    var removed = false;
+    for (inv.nodes) |existing| {
+        if (std.mem.eql(u8, existing.node_id, node_id)) {
+            removed = true;
+        } else {
+            try kept.append(arena, existing);
+        }
+    }
+    if (!removed) {
+        fatal(io, "node '{s}' not found in '{s}'", .{ node_id, inv_path });
+    }
+    inv.nodes = kept.items;
+
+    const zon_bytes = try config.formatInventoryZonAlloc(arena, inv);
+    stdx.fs.writeFilePublic(io, inv_path, zon_bytes, true) catch |err| {
+        fatal(io, "failed to write '{s}': {s}", .{ inv_path, @errorName(err) });
+    };
+
+    var out_buf: [512]u8 = undefined;
+    var w = std.Io.File.stdout().writer(io, &out_buf);
+    try w.interface.print("Removed node '{s}' from {s}\n", .{ node_id, inv_path });
+    try w.interface.flush();
+}
+
+fn printNodeUsage(io: std.Io) !void {
     var buf: [512]u8 = undefined;
+    var w = std.Io.File.stdout().writer(io, &buf);
+    try w.interface.writeAll(
+        \\Usage: tower node <subcommand> [options]
+        \\
+        \\Subcommands:
+        \\  add     Add or update a node in inventory.zon
+        \\  ls      List configured nodes (alias: list)
+        \\  rm      Remove a node from inventory.zon (alias: remove)
+        \\
+    );
+    try w.interface.flush();
+}
+
+fn printRootUsage(io: std.Io) !void {
+    var buf: [640]u8 = undefined;
     var w = std.Io.File.stdout().writer(io, &buf);
     try w.interface.writeAll(
         \\Usage: tower <command> [options]
         \\
         \\Commands:
         \\  keygen      Generate an Ed25519 controller or release keypair
+        \\  node        Manage saved nodes in inventory.zon (add, ls, rm)
         \\  health      Query health telemetry across Beacon nodes
         \\  exec        Execute a command remotely across Beacon nodes
         \\  containers  Manage Docker containers on Linux Beacon nodes

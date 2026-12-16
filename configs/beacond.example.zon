@@ -1,26 +1,12 @@
 .{
-    .node_id = "example-node",
-    .listen_host = "127.0.0.1",
-    .listen_port = 9470,
-    .allow_any_listen = false,
-    .labels = .{
-        .{ .key = "role", .value = "workstation" },
-        .{ .key = "os", .value = "macos" },
-    },
-    .capabilities = .{
-        .allow_exec = false,
-        .allow_containers = false,
-        // agent.update also requires a release Ed25519 public key compiled in via -Drelease_pubkey=<64-hex>.
-        .allow_update = true,
-    },
-    // When allow_exec = true and exec_allowlist is non-empty, argv[0] must match verbatim.
-    // An empty list permits any executable when allow_exec = true.
-    .exec_allowlist = .{},
-    // Linux-only Docker Engine Unix socket path (used when allow_containers = true).
-    .docker_socket_path = "/var/run/docker.sock",
-    // Replace with the 64-char lowercase hex public key printed by `tower keygen`.
+    // Paste the 64-char hex pubkey from `tower keygen`, or point to a `.pub` file.
     // Zero placeholder keys are rejected fail-closed on startup.
-    .authorized_controllers = .{
+    .keys = .{
         "0000000000000000000000000000000000000000000000000000000000000000",
     },
+    // Optional overrides (defaults: local hostname, 127.0.0.1:9470, allow_exec = false):
+    // .node_id = "mac-local",
+    // .listen = "127.0.0.1:9470",
+    // .labels = .{ "role=workstation", "os=macos" },
+    // .allow_exec = true,
 }
