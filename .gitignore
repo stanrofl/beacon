@@ -7,3 +7,4 @@ zig-out/
 .env
 .DS_Store
 beacond.zon
+inventory.zon
